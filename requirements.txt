@@ -1,0 +1,10 @@
+fastapi==0.95.2
+pydantic==1.10.13
+uvicorn
+groq
+gtts
+python-multipart
+python-dotenv
+langchain
+langchain-core
+langchain-groq

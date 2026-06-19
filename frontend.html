@@ -1,0 +1,570 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Language Tutor</title>
+<style>
+  body { font-family: Arial; max-width: 600px; margin: 40px auto; padding: 0 20px; }
+  button { padding: 12px 20px; margin: 8px 4px; font-size: 16px; cursor: pointer; border-radius: 8px; border: 1px solid #ccc; }
+  .record-btn { background: #ff4d4d; color: white; }
+  .record-btn.recording { background: #cc0000; }
+  .box { border: 1px solid #ddd; border-radius: 8px; padding: 16px; margin: 12px 0; background: #fafafa; }
+  .target { font-size: 28px; font-weight: bold; }
+  .romanized { font-size: 18px; color: #555; }
+  .tip { font-size: 14px; color: #888; }
+  .tabs { display: flex; gap: 10px; margin-bottom: 20px; }
+  .tab { flex: 1; text-align: center; padding: 10px; background: #eee; border-radius: 8px; cursor: pointer; }
+  .tab.active { background: #4CAF50; color: white; }
+  .hidden { display: none; }
+  input[type=text] { width: 100%; padding: 10px; font-size: 16px; margin: 8px 0; box-sizing: border-box; }
+  select { padding: 10px; font-size: 16px; margin-bottom: 10px; width: 100%; border-radius: 8px; }
+  #status, #convStatus { font-size: 13px; color: #999; margin: 4px 0; min-height: 20px; }
+  #convTranscript { font-size: 14px; color: #333; margin: 4px 0; min-height: 20px; }
+  .meter { height: 6px; background: #eee; border-radius: 3px; margin: 6px 0; overflow: hidden; }
+  .meter-fill { height: 100%; background: #4CAF50; width: 0%; transition: width 0.1s; }
+</style>
+</head>
+<body>
+
+<h2>Language Tutor</h2>
+
+<select id="langSelect" onchange="changeLanguage()">
+  <option value="chinese">Chinese</option>
+  <option value="japanese">Japanese</option>
+  <option value="korean">Korean</option>
+</select>
+
+<div class="tabs">
+  <div class="tab active" onclick="switchTab('pronunciation')">Pronunciation Practice</div>
+  <div class="tab" onclick="switchTab('conversation')">Conversation</div>
+</div>
+
+<!-- ============ MODE 1: PRONUNCIATION ============ -->
+<div id="pronunciation-tab">
+  <input type="text" id="sentenceInput" placeholder="Type an English sentence (e.g. I want to drink coffee)" onkeydown="if(event.key==='Enter') learnSentence()">
+  <button onclick="learnSentence()">Get Translation</button>
+
+  <div id="lessonBox" class="box hidden">
+    <div class="target" id="targetText"></div>
+    <div class="romanized" id="romanizedText"></div>
+    <div class="tip" id="tipText"></div>
+    <button onclick="speakLesson()">Hear it</button>
+  </div>
+
+  <div id="recordSection" class="hidden">
+    <button class="record-btn" id="pronRecordBtn" onclick="togglePronRecording()">Record your attempt</button>
+    <div id="status"></div>
+    <div id="pronTranscript"></div>
+    <div id="pronFeedback" class="box hidden"></div>
+  </div>
+
+  <div class="box">
+    <strong>Score:</strong> <span id="scoreText">0% (0/0)</span>
+    <button onclick="resetScore()">Reset Score</button>
+  </div>
+</div>
+
+<!-- ============ MODE 2: CONVERSATION ============ -->
+<div id="conversation-tab" class="hidden">
+  <button class="record-btn" id="convRecordBtn" onclick="toggleConversation()">Start Conversation</button>
+  <button onclick="resetConversation()">Reset Conversation</button>
+  <div id="convStatus"></div>
+  <div class="meter"><div class="meter-fill" id="meterFill"></div></div>
+  <div id="convTranscript"></div>
+
+  <div id="convReply" class="box hidden">
+    <div class="target" id="replyText"></div>
+    <div class="romanized" id="replyRomanized"></div>
+    <div id="correctionText" class="tip"></div>
+    <button onclick="speakReply()">Hear reply</button>
+  </div>
+</div>
+
+<script>
+const API_URL = "http://127.0.0.1:8000";
+
+let currentLangName = "chinese";
+let currentMode = "pronunciation";
+
+// ── Pronunciation recording state ──
+let pronMediaRecorder, pronChunks = [], pronIsRecording = false;
+
+// ── Conversation state ──
+let convActive = false;
+let convMediaRecorder;
+let convChunks = [];
+let convStream = null;
+let convAudioContext = null;
+let convAnalyser = null;
+let convSilenceTimer = null;
+let convMaxTimer = null;
+let convProcessing = false;
+
+// Noise filtering tuning
+const VOICE_RMS_THRESHOLD = 0.04;   // raised from 0.01 — ignores fans/AC/background hum
+const VOICE_FREQ_MIN = 85;          // human voice fundamental range (Hz)
+const VOICE_FREQ_MAX = 3000;
+const CONV_SILENCE_MS = 3000;       // silence duration before responding
+const CONV_MAX_MS = 30000;          // safety cap per turn
+const MIN_SPEECH_MS = 400;          // ignore blips shorter than this
+
+let lastLessonText = "";
+let lastReplyText = "";
+
+let sharedStream = null;
+
+async function getStream() {
+  if (!sharedStream || !sharedStream.active) {
+    sharedStream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true
+      }
+    });
+  }
+  return sharedStream;
+}
+
+// ====================================================
+// LANGUAGE & TABS
+// ====================================================
+async function changeLanguage() {
+  currentLangName = document.getElementById('langSelect').value;
+  if (convActive) stopConversation();
+  await fetch(`${API_URL}/${currentLangName}/conversation/reset`, { method: "POST" });
+  clearUI();
+}
+
+function clearUI() {
+  document.getElementById('convReply').classList.add('hidden');
+  document.getElementById('convTranscript').textContent = "";
+  document.getElementById('lessonBox').classList.add('hidden');
+  document.getElementById('recordSection').classList.add('hidden');
+  document.getElementById('pronFeedback').classList.add('hidden');
+  document.getElementById('pronTranscript').textContent = "";
+  document.getElementById('sentenceInput').value = "";
+  document.getElementById('scoreText').textContent = "0% (0/0)";
+  document.getElementById('convStatus').textContent = "";
+}
+
+function switchTab(tab) {
+  document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+  document.querySelectorAll('[id$="-tab"]').forEach(t => t.classList.add('hidden'));
+  document.getElementById(tab + '-tab').classList.remove('hidden');
+  document.querySelectorAll('.tab')[tab === 'pronunciation' ? 0 : 1].classList.add('active');
+  currentMode = tab;
+  if (tab === 'pronunciation' && convActive) stopConversation();
+}
+
+// ====================================================
+// MODE 1: PRONUNCIATION
+// ====================================================
+async function learnSentence() {
+  const sentence = document.getElementById('sentenceInput').value.trim();
+  if (!sentence) return alert("Please type a sentence");
+
+  const res = await fetch(`${API_URL}/${currentLangName}/pronunciation/learn`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ sentence })
+  });
+  const data = await res.json();
+
+  document.getElementById('targetText').textContent = data.translation;
+  document.getElementById('romanizedText').textContent = data.romanized;
+  document.getElementById('tipText').textContent = "Tip: " + data.tip;
+  document.getElementById('lessonBox').classList.remove('hidden');
+  document.getElementById('recordSection').classList.remove('hidden');
+  document.getElementById('pronFeedback').classList.add('hidden');
+  document.getElementById('pronTranscript').textContent = "";
+  lastLessonText = data.translation;
+}
+
+async function speakLesson() {
+  await playSpeech(lastLessonText, "pronunciation");
+}
+
+function getSupportedMimeType() {
+  for (const t of ['audio/webm', 'audio/ogg', 'audio/mp4', 'audio/wav']) {
+    if (MediaRecorder.isTypeSupported(t)) return t;
+  }
+  return '';
+}
+
+async function togglePronRecording() {
+  const btn = document.getElementById('pronRecordBtn');
+  const statusEl = document.getElementById('status');
+
+  if (!pronIsRecording) {
+    const stream = await getStream().catch(e => { alert("Mic error: " + e.message); return null; });
+    if (!stream) return;
+
+    const mimeType = getSupportedMimeType();
+    pronMediaRecorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+    pronChunks = [];
+
+    pronMediaRecorder.ondataavailable = e => { if (e.data.size > 0) pronChunks.push(e.data); };
+    pronMediaRecorder.onstop = () => processPronRecording();
+
+    pronMediaRecorder.start();
+    pronIsRecording = true;
+    btn.textContent = "Stop Recording";
+    btn.classList.add('recording');
+    statusEl.textContent = "Listening...";
+  } else {
+    pronMediaRecorder.stop();
+    pronIsRecording = false;
+    btn.textContent = "Record your attempt";
+    btn.classList.remove('recording');
+    statusEl.textContent = "Processing...";
+  }
+}
+
+async function processPronRecording() {
+  const statusEl = document.getElementById('status');
+  if (pronChunks.length === 0) { statusEl.textContent = "No audio. Try again."; return; }
+
+  const mimeType = pronMediaRecorder.mimeType || 'audio/webm';
+  const ext = mimeType.includes('webm') ? 'webm' : mimeType.includes('ogg') ? 'ogg' : mimeType.includes('mp4') ? 'mp4' : 'wav';
+  const blob = new Blob(pronChunks, { type: mimeType });
+  const formData = new FormData();
+  formData.append('file', blob, `recording.${ext}`);
+
+  try {
+    const res = await fetch(`${API_URL}/${currentLangName}/pronunciation/transcribe`, { method: "POST", body: formData });
+    const data = await res.json();
+    const text = data.transcription;
+
+    document.getElementById('pronTranscript').textContent = "You said: " + text;
+    statusEl.textContent = "Checking...";
+    await checkPronunciation(text);
+    statusEl.textContent = "";
+  } catch (e) {
+    statusEl.textContent = "Error: " + e.message;
+  }
+}
+
+async function checkPronunciation(text) {
+  const res = await fetch(`${API_URL}/${currentLangName}/pronunciation/check`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ text })
+  });
+  const data = await res.json();
+
+  const romanLabel = data.romanization_label || "Romanized";
+  const userRomanized = data.user_romanized ? ` (${romanLabel}: ${data.user_romanized})` : "";
+  document.getElementById('pronTranscript').textContent = `You said: ${text}${userRomanized}`;
+
+  const feedbackBox = document.getElementById('pronFeedback');
+  feedbackBox.textContent = (data.is_correct ? "Correct: " : "Needs work: ") + data.feedback;
+  feedbackBox.classList.remove('hidden');
+  getReport();
+}
+
+async function getReport() {
+  const res = await fetch(`${API_URL}/${currentLangName}/pronunciation/report`);
+  const data = await res.json();
+  document.getElementById('scoreText').textContent = `${data.score_percent}% (${data.correct}/${data.total_attempts})`;
+}
+
+async function resetScore() {
+  await fetch(`${API_URL}/${currentLangName}/pronunciation/reset-score`, { method: "POST" });
+  document.getElementById('scoreText').textContent = "0% (0/0)";
+}
+
+// ====================================================
+// MODE 2: CONVERSATION — continuous loop with noise filtering
+// ====================================================
+
+async function toggleConversation() {
+  if (!convActive) {
+    await startConversation();
+  } else {
+    stopConversation();
+  }
+}
+
+async function startConversation() {
+  const btn = document.getElementById('convRecordBtn');
+  convStream = await getStream().catch(e => { alert("Mic error: " + e.message); return null; });
+  if (!convStream) return;
+
+  convActive = true;
+  btn.textContent = "Stop Conversation";
+  btn.classList.add('recording');
+
+  startConvTurn();
+}
+
+function stopConversation() {
+  convActive = false;
+  convProcessing = false;
+  clearTimeout(convSilenceTimer);
+  clearTimeout(convMaxTimer);
+
+  if (convMediaRecorder && convMediaRecorder.state !== "inactive") {
+    convMediaRecorder.stop();
+  }
+  if (convAudioContext) {
+    convAudioContext.close();
+    convAudioContext = null;
+  }
+
+  document.getElementById('meterFill').style.width = "0%";
+  const btn = document.getElementById('convRecordBtn');
+  btn.textContent = "Start Conversation";
+  btn.classList.remove('recording');
+  document.getElementById('convStatus').textContent = "Conversation stopped.";
+}
+
+function startConvTurn() {
+  if (!convActive) return;
+
+  const statusEl = document.getElementById('convStatus');
+  convChunks = [];
+
+  const mimeType = getSupportedMimeType();
+  convMediaRecorder = mimeType
+    ? new MediaRecorder(convStream, { mimeType })
+    : new MediaRecorder(convStream);
+
+  convMediaRecorder.ondataavailable = e => {
+    if (e.data.size > 0) convChunks.push(e.data);
+  };
+
+  convMediaRecorder.onstop = async () => {
+    if (!convActive) return;
+    await processConvTurn();
+  };
+
+  convMediaRecorder.start(100);
+  statusEl.textContent = "Waiting for speech...";
+
+  startConvVoiceDetection(statusEl);
+
+  convMaxTimer = setTimeout(() => {
+    if (convActive && !convProcessing) triggerConvStop();
+  }, CONV_MAX_MS);
+}
+
+// Voice detection: combines RMS volume threshold + dominant-frequency check
+// to reject steady background noise (fans, AC hum, traffic) which usually
+// sits below the voice frequency band or lacks the variation real speech has.
+function startConvVoiceDetection(statusEl) {
+  if (convAudioContext) convAudioContext.close();
+
+  convAudioContext = new (window.AudioContext || window.webkitAudioContext)();
+  const source = convAudioContext.createMediaStreamSource(convStream);
+
+  // High-pass filter to cut low-frequency rumble (fans, AC, traffic)
+  const highpass = convAudioContext.createBiquadFilter();
+  highpass.type = "highpass";
+  highpass.frequency.value = VOICE_FREQ_MIN;
+
+  // Low-pass filter to cut high-frequency hiss
+  const lowpass = convAudioContext.createBiquadFilter();
+  lowpass.type = "lowpass";
+  lowpass.frequency.value = VOICE_FREQ_MAX;
+
+  convAnalyser = convAudioContext.createAnalyser();
+  convAnalyser.fftSize = 1024;
+
+  source.connect(highpass);
+  highpass.connect(lowpass);
+  lowpass.connect(convAnalyser);
+
+  const dataArray = new Uint8Array(convAnalyser.frequencyBinCount);
+  const meterFill = document.getElementById('meterFill');
+
+  let silenceStart = null;
+  let speechDetected = false;
+  let speechStart = null;
+
+  function checkVolume() {
+    if (!convActive || convProcessing) return;
+
+    convAnalyser.getByteTimeDomainData(dataArray);
+    let sum = 0;
+    for (let i = 0; i < dataArray.length; i++) {
+      const val = (dataArray[i] - 128) / 128;
+      sum += val * val;
+    }
+    const rms = Math.sqrt(sum / dataArray.length);
+
+    meterFill.style.width = Math.min(100, rms * 400) + "%";
+
+    const isVoice = rms > VOICE_RMS_THRESHOLD;
+
+    if (isVoice) {
+      if (!speechStart) speechStart = Date.now();
+      const speechDuration = Date.now() - speechStart;
+
+      // Only count as real speech after a minimum duration (filters clicks/pops)
+      if (speechDuration > MIN_SPEECH_MS) {
+        speechDetected = true;
+      }
+
+      silenceStart = null;
+      clearTimeout(convSilenceTimer);
+      statusEl.textContent = "Listening...";
+    } else {
+      speechStart = null;
+
+      if (speechDetected) {
+        if (!silenceStart) {
+          silenceStart = Date.now();
+          convSilenceTimer = setTimeout(() => {
+            if (convActive && !convProcessing) {
+              statusEl.textContent = "Processing...";
+              triggerConvStop();
+            }
+          }, CONV_SILENCE_MS);
+        }
+        const elapsed = silenceStart ? Date.now() - silenceStart : 0;
+        const remaining = Math.max(0, Math.ceil((CONV_SILENCE_MS - elapsed) / 1000));
+        statusEl.textContent = `Pausing... responding in ${remaining}s`;
+      } else {
+        statusEl.textContent = "Waiting for speech...";
+      }
+    }
+
+    requestAnimationFrame(checkVolume);
+  }
+
+  checkVolume();
+}
+
+function triggerConvStop() {
+  convProcessing = true;
+  clearTimeout(convSilenceTimer);
+  clearTimeout(convMaxTimer);
+
+  if (convAudioContext) {
+    convAudioContext.close();
+    convAudioContext = null;
+  }
+
+  if (convMediaRecorder && convMediaRecorder.state !== "inactive") {
+    convMediaRecorder.stop();
+  }
+}
+
+async function processConvTurn() {
+  const statusEl = document.getElementById('convStatus');
+
+  if (convChunks.length === 0) {
+    convProcessing = false;
+    if (convActive) startConvTurn();
+    return;
+  }
+
+  const mimeType = convMediaRecorder.mimeType || 'audio/webm';
+  const ext = mimeType.includes('webm') ? 'webm' : mimeType.includes('ogg') ? 'ogg' : mimeType.includes('mp4') ? 'mp4' : 'wav';
+  const blob = new Blob(convChunks, { type: mimeType });
+  const formData = new FormData();
+  formData.append('file', blob, `recording.${ext}`);
+
+  try {
+    statusEl.textContent = "Transcribing...";
+    const transRes = await fetch(`${API_URL}/${currentLangName}/conversation/transcribe`, {
+      method: "POST",
+      body: formData
+    });
+    const transData = await transRes.json();
+    const text = transData.transcription;
+
+    if (!text || text.trim() === "") {
+      statusEl.textContent = "Nothing heard. Listening again...";
+      convProcessing = false;
+      if (convActive) startConvTurn();
+      return;
+    }
+
+    document.getElementById('convTranscript').textContent = "You said: " + text;
+
+    statusEl.textContent = "Thinking...";
+    await sendChatMessage(text);
+
+    convProcessing = false;
+    if (convActive) {
+      setTimeout(() => startConvTurn(), 400);
+    }
+
+  } catch (e) {
+    statusEl.textContent = "Error: " + e.message;
+    convProcessing = false;
+    if (convActive) setTimeout(() => startConvTurn(), 1000);
+  }
+}
+
+async function sendChatMessage(text) {
+  const res = await fetch(`${API_URL}/${currentLangName}/conversation/chat`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ text })
+  });
+  const data = await res.json();
+
+  const userRomanized = data.user_romanized ? ` (${data.user_romanized})` : "";
+  document.getElementById('convTranscript').textContent = `You said: ${text}${userRomanized}`;
+
+  document.getElementById('replyText').textContent = data.reply_text;
+  document.getElementById('replyRomanized').textContent = data.reply_romanized;
+  document.getElementById('correctionText').textContent = data.correction ? "Note: " + data.correction : "";
+  document.getElementById('convReply').classList.remove('hidden');
+  lastReplyText = data.reply_text;
+
+  await playSpeechAndWait(data.reply_text, "conversation");
+}
+
+async function speakReply() {
+  await playSpeech(lastReplyText, "conversation");
+}
+
+// ====================================================
+// SHARED: TTS
+// ====================================================
+async function playSpeech(text, mode) {
+  if (!text) return;
+  const res = await fetch(`${API_URL}/${currentLangName}/${mode}/speak`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ text })
+  });
+  const blob = await res.blob();
+  const audio = new Audio(URL.createObjectURL(blob));
+  audio.play();
+}
+
+async function playSpeechAndWait(text, mode) {
+  if (!text) return;
+  const res = await fetch(`${API_URL}/${currentLangName}/${mode}/speak`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ text })
+  });
+  const blob = await res.blob();
+  const audio = new Audio(URL.createObjectURL(blob));
+  return new Promise(resolve => {
+    audio.onended = resolve;
+    audio.onerror = resolve;
+    audio.play();
+  });
+}
+
+// ====================================================
+// SHARED: Conversation reset
+// ====================================================
+async function resetConversation() {
+  if (convActive) stopConversation();
+  await fetch(`${API_URL}/${currentLangName}/conversation/reset`, { method: "POST" });
+  document.getElementById('convTranscript').textContent = "";
+  document.getElementById('convReply').classList.add('hidden');
+  document.getElementById('convStatus').textContent = "Conversation reset.";
+}
+</script>
+
+</body>
+</html>
